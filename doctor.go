@@ -491,17 +491,17 @@ nslookup baidu.com >/dev/null 2>&1 && echo DNS:ok || echo DNS:fail`
 	res := &probeResult{Endpoint: endpoint}
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
-		switch {
-		case line == "GW:ok":
+		switch line {
+		case "GW:ok":
 			res.GatewayOK = true
-		case line == "PUB:ok":
+		case "PUB:ok":
 			res.PublicOK = true
-		case line == "EP:ok":
+		case "EP:ok":
 			res.EndpointOK = true
-		case line == "DNS:ok":
+		case "DNS:ok":
 			v := true
 			res.DNSOK = &v
-		case line == "DNS:fail":
+		case "DNS:fail":
 			v := false
 			res.DNSOK = &v
 		}

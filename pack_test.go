@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -56,6 +57,79 @@ func TestPlatformDigestFromList(t *testing.T) {
 	single := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json"}`)
 	if _, isList, err := platformDigestFromList(single, "arm64"); err != nil || isList {
 		t.Errorf("single manifest = %v,%v; want not-a-list and no error", isList, err)
+	}
+}
+
+// inspectManifest: buildx raw inspection is preferred, docker manifest
+// inspect is the fallback, and both failures carry their stderr.
+func TestInspectManifestFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake docker executable is a shell script")
+	}
+	cases := []struct {
+		name    string
+		script  string
+		want    string
+		wantErr []string
+	}{
+		{
+			name: "buildx preferred",
+			script: `#!/bin/sh
+case "$*" in
+  *"buildx imagetools inspect --raw"*) echo '{"manifests":[{"digest":"sha256:buildx"}]}' ;;
+  *"manifest inspect"*) echo '{"manifests":[{"digest":"sha256:manifest"}]}' ;;
+  *) exit 2 ;;
+esac
+`,
+			want: `{"manifests":[{"digest":"sha256:buildx"}]}`,
+		},
+		{
+			name: "manifest fallback",
+			script: `#!/bin/sh
+case "$*" in
+  *"buildx imagetools inspect --raw"*) echo "buildx failed" >&2; exit 1 ;;
+  *"manifest inspect"*) echo '{"manifests":[{"digest":"sha256:manifest"}]}' ;;
+  *) exit 2 ;;
+esac
+`,
+			want: `{"manifests":[{"digest":"sha256:manifest"}]}`,
+		},
+		{
+			name: "both unavailable",
+			script: `#!/bin/sh
+echo "registry unreachable" >&2
+exit 1
+`,
+			wantErr: []string{"registry unreachable"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(tc.script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			out, err := inspectManifest(context.Background(), "example/app:1")
+			if len(tc.wantErr) > 0 {
+				if err == nil {
+					t.Fatal("inspectManifest must fail when both commands fail")
+				}
+				for _, want := range tc.wantErr {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error %q does not contain %q", err, want)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("inspectManifest: %v", err)
+			}
+			if got := strings.TrimSpace(string(out)); got != tc.want {
+				t.Errorf("inspectManifest = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

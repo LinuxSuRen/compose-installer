@@ -432,7 +432,11 @@ func pullAndSave(ctx context.Context, j packLogger, images []string, saveFile, p
 			}
 		}
 		if len(bad) > 0 {
-			return fmt.Errorf("docker save failed, problem images: %s", strings.Join(bad, "; "))
+			hint := ""
+			if strings.Contains(strings.Join(bad, "; "), "unable to create manifests file") {
+				hint = " (the tag points at a multi-arch index whose other platform manifests are not local; under the containerd image store set HTTP(S)_PROXY so manifest inspection can pin the target platform digest, then retry)"
+			}
+			return fmt.Errorf("docker save failed, problem images: %s%s", strings.Join(bad, "; "), hint)
 		}
 		return fmt.Errorf("docker save failed: %s", lastLines(out, 3))
 	}
@@ -483,19 +487,51 @@ func imageRepoOf(ref string) string {
 	return ref
 }
 
+// inspectManifest returns the raw top-level manifest document of img: a
+// manifest index for multi-arch images, or a single manifest otherwise.
+//
+// `docker buildx imagetools inspect --raw` is tried first. `docker manifest
+// inspect` may fetch every platform manifest and attestation blob referenced
+// by an OCI index, which fails when the registry is only reachable through a
+// proxy (observed: CloudFront EOF), while buildx requests only the index.
+// Both commands use the CLI's network stack, so HTTP(S)_PROXY must be set for
+// proxied registries; the daemon's own proxy configuration is not inherited.
+func inspectManifest(ctx context.Context, img string) ([]byte, error) {
+	buildxOut, buildxErr := exec.CommandContext(ctx, "docker", "buildx", "imagetools", "inspect", "--raw", img).Output()
+	if buildxErr == nil {
+		return buildxOut, nil
+	}
+	manifestOut, manifestErr := exec.CommandContext(ctx, "docker", "manifest", "inspect", img).Output()
+	if manifestErr == nil {
+		return manifestOut, nil
+	}
+	return nil, fmt.Errorf("buildx imagetools inspect: %s; docker manifest inspect: %s",
+		commandErrorText(buildxErr), commandErrorText(manifestErr))
+}
+
+// commandErrorText returns the last stderr line of a failed docker command
+// (docker CLI errors usually end with the actionable cause) or the error
+// itself when stderr is empty.
+func commandErrorText(err error) string {
+	if exitErr, ok := err.(*exec.ExitError); ok && len(exitErr.Stderr) > 0 {
+		return lastLines(exitErr.Stderr, 1)
+	}
+	return err.Error()
+}
+
 // pullForPlatform pulls an image and makes sure the local tag points at the
 // **single-platform manifest** of the target platform.
 // Background: under the containerd image store docker pull --platform leaves
 // the tag pointing at the multi-arch index, and docker save then requires
 // the manifests of ALL platforms of that index to be present locally — with
 // only one platform pulled, save fails with "content digest … not found".
-// Multi-arch images therefore go: manifest inspect resolves the target
+// Multi-arch images therefore go: manifest inspection resolves the target
 // platform digest -> pull by digest (single manifest) -> tag back to the
-// original reference. Single-manifest images, or when inspect is
+// original reference. Single-manifest images, or when inspection is
 // unavailable, fall back to a --platform pull.
 func pullForPlatform(ctx context.Context, j packLogger, idx, total int, img, platform string) error {
 	arch := strings.TrimPrefix(platform, "linux/")
-	out, ierr := exec.CommandContext(ctx, "docker", "manifest", "inspect", img).Output()
+	out, ierr := inspectManifest(ctx, img)
 	if ierr == nil {
 		digest, isList, perr := platformDigestFromList(out, arch)
 		if perr != nil {
@@ -513,7 +549,8 @@ func pullForPlatform(ctx context.Context, j packLogger, idx, total int, img, pla
 			return nil
 		}
 	} else {
-		j.Logf("[%d/%d] docker manifest inspect %s unavailable (%v), falling back to --platform pull", idx, total, img, ierr)
+		j.Logf("[%d/%d] manifest inspection for %s unavailable (%v)", idx, total, img, ierr)
+		j.Logf("falling back to --platform pull; under the containerd image store this can leave a multi-arch index tag (set HTTP(S)_PROXY for proxied registries)")
 	}
 	return pullWithRetry(ctx, j, idx, total, img, platform)
 }
@@ -590,7 +627,9 @@ func extractImageDir(ctx context.Context, j packLogger, image, srcPath, dstDir, 
 	if out, err := exec.CommandContext(ctx, "docker", "create", "--name", ctr, image, "true").CombinedOutput(); err != nil {
 		return fmt.Errorf("docker create failed: %s", lastLines(out, 3))
 	}
-	defer exec.CommandContext(context.Background(), "docker", "rm", "-f", ctr).Run()
+	defer func() {
+		_ = exec.CommandContext(context.Background(), "docker", "rm", "-f", ctr).Run()
+	}()
 
 	src := ctr + ":" + srcPath
 	j.Logf("extracting %s:%s", image, srcPath)

@@ -269,7 +269,7 @@ func main() {
 		}
 		index, _ := fs.ReadFile(dist, "index.html")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write(index)
+		_, _ = w.Write(index)
 	})
 
 	// Port policy: with the default address (no explicit -addr), when the
