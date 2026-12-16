@@ -503,7 +503,7 @@ func (r *SSHRunner) Run(ctx context.Context, out io.Writer, dir, cmd string, env
 	go func() { done <- sess.Run(full) }()
 	select {
 	case <-ctx.Done():
-		sess.Signal(ssh.SIGKILL)
+		_ = sess.Signal(ssh.SIGKILL)
 		return ctx.Err()
 	case err := <-done:
 		return err

@@ -627,7 +627,9 @@ func extractImageDir(ctx context.Context, j packLogger, image, srcPath, dstDir, 
 	if out, err := exec.CommandContext(ctx, "docker", "create", "--name", ctr, image, "true").CombinedOutput(); err != nil {
 		return fmt.Errorf("docker create failed: %s", lastLines(out, 3))
 	}
-	defer exec.CommandContext(context.Background(), "docker", "rm", "-f", ctr).Run()
+	defer func() {
+		_ = exec.CommandContext(context.Background(), "docker", "rm", "-f", ctr).Run()
+	}()
 
 	src := ctr + ":" + srcPath
 	j.Logf("extracting %s:%s", image, srcPath)

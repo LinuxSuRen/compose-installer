@@ -1,0 +1,11 @@
+version: "2"
+
+linters:
+  # Standard set (errcheck, govet, ineffassign, staticcheck, unused).
+  default: standard
+  exclusions:
+    presets:
+      # Ignore unchecked Close/os.Remove/fmt.Print-style errors (the default Go
+      # convention); archive finalization errors that matter are checked
+      # explicitly in pack.go.
+      - std-error-handling

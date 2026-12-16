@@ -1314,13 +1314,8 @@ func buildEnvFile(ctx context.Context, runner Runner, repoWorkdir, installDir st
 			base = []byte(out)
 		}
 	}
-	var out []string
-	for _, line := range strings.Split(string(base), "\n") {
-		out = append(out, line)
-	}
-	for _, kv := range tagEnvVars(m.Components) {
-		out = append(out, kv)
-	}
+	out := strings.Split(string(base), "\n")
+	out = append(out, tagEnvVars(m.Components)...)
 	for _, k := range sortedEnvKeys(m.EnvExports) {
 		out = append(out, k+"="+strings.ReplaceAll(m.EnvExports[k], "{version}", m.Version))
 	}
