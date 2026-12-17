@@ -21,12 +21,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      # go:embed requires web/dist to exist; a placeholder is enough for the
-      # Go jobs (the web job below builds the real UI).
-      - name: Placeholder web/dist for embed
-        run: |
-          mkdir -p web/dist
-          printf '<!doctype html><html lang="en"></html>' > web/dist/index.html
+      # web/dist/index.html is committed as a build placeholder so a clean
+      # checkout compiles (and `go install` works); the web job below builds
+      # the real UI.
       - run: go vet .
       - run: go build .
       - run: go test ./...

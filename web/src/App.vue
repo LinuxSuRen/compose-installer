@@ -3,7 +3,7 @@
     <header class="top">
       <h1>compose-installer</h1>
       <span class="sub">Pack (online machine) · Install (local / SSH remote)</span>
-      <span v-if="ver" class="sub" style="margin-left:auto">v{{ ver }}</span>
+      <span v-if="ver" class="sub" style="margin-left:auto">{{ ver }}</span>
     </header>
 
     <div class="tabs">
@@ -37,6 +37,7 @@ watch(tab, v => {
 const jobId = ref('')
 const jobStatus = ref('') // '' | running | success | failed
 const ver = ref('')
+const JOB_KEY = 'compose-installer.job'
 
 // Pack tab visibility: hidden by default when the backend reports hidePack
 // (container deliverable); typing openthebox on an empty spot unlocks it for
@@ -45,6 +46,12 @@ const UNLOCK_KEY = 'compose-installer.pack-unlocked'
 const packVisible = ref(true)
 
 onMounted(async () => {
+  // Restore a running/finished job after a reload: the server keeps the job,
+  // only the page state is lost.
+  try {
+    const saved = sessionStorage.getItem(JOB_KEY)
+    if (saved) jobId.value = saved
+  } catch { /* ignore */ }
   try {
     const h = await api.health()
     ver.value = h.version || ''
@@ -80,6 +87,7 @@ onUnmounted(() => removeEventListener('keydown', onKeydown))
 function onStarted (id) {
   jobId.value = id
   jobStatus.value = 'running'
+  try { sessionStorage.setItem(JOB_KEY, id) } catch { /* ignore */ }
 }
 </script>
 

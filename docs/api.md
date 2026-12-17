@@ -5,6 +5,14 @@ The web UI and the mobile clients ([Android](https://github.com/LinuxSuRen/compo
 HTTP API served by the `compose-installer` binary. All endpoints are JSON; errors
 use `{"error": "message"}` with an appropriate HTTP status code.
 
+`POST` endpoints require `Content-Type: application/json`; cross-origin
+requests are rejected (same-host `Origin` only) and a loopback-bound server
+only accepts loopback `Host` headers. The API has no user authentication: keep
+it on localhost, start it with `-auth-token` / `COMPOSE_INSTALLER_TOKEN`
+(then every `/api` endpoint except `/api/health` requires
+`Authorization: Bearer <token>`; `?token=` works for the first browser visit),
+or put an authenticating TLS proxy in front when exposing it.
+
 Long-running work (pack, install) is asynchronous: `POST` returns a `jobId`
 immediately, the client polls `GET /api/jobs/{id}?offset=N` and renders the
 incremental log lines.
@@ -57,7 +65,26 @@ Describes the machine running the tool (the Install page adapts to it):
 
 ### `GET /api/fs?path=<path>`
 
-Directory listing for path pickers: `{"path": "...", "dirs": [...], "files": [...]}`.
+Directory listing for path pickers:
+
+```json
+{
+  "path": "/home/rick",
+  "isDir": true,
+  "parent": "/home",
+  "entries": [
+    {"name": "projects", "isDir": true, "modTime": "2026-12-15 10:04"},
+    {"name": "bundle.tar.gz", "isDir": false, "size": 173, "modTime": "2026-12-15 10:05"}
+  ],
+  "roots": ["/"],
+  "focus": ""
+}
+```
+
+`entries` is sorted directories-first. When `path` points at a file the parent
+directory is returned instead and `focus` carries the file name, so the picker
+can preselect it. `roots` lists the switchable filesystem roots (drive letters
+on Windows).
 
 ## Bundle inspection (Install page)
 
@@ -88,7 +115,7 @@ Body: [`PackRequest`](#packrequest). Response: `{"jobId": "pack-1731584400-1"}`.
   "env": "test",
   "version": "1.0",
   "profiles": ["gpu"],
-  "installerImage": "ghcr.io/linuxsuren/compose-installer/docker-offline:27.5.1",
+  "installerImage": "ghcr.io/linuxsuren/compose-installer/docker-offline:27.5.1-dind",
   "installerPath": "/offline",
   "output": "",
   "registry": "",
@@ -104,7 +131,7 @@ Body: [`PackRequest`](#packrequest). Response: `{"jobId": "pack-1731584400-1"}`.
 | `product`/`env` | select from `GET /api/project` |
 | `version` | major version; empty = `latest`; ignored for unversioned environments |
 | `profiles` | compose profiles baked into the bundle |
-| `installerImage` | image carrying docker/compose offline materials under `installerPath` (needs `install.sh`); offline bundles only |
+| `installerImage` | image carrying docker/compose offline materials under `installerPath` (needs `install.sh`); offline bundles only. The web UI pre-fills `ghcr.io/linuxsuren/compose-installer/docker-offline:27.5.1-dind`; empty = bundle ships no docker materials |
 | `online` | online bundle: no images, no docker materials |
 | `platform` | `linux/amd64` / `linux/arm64`; empty or `auto` = packing machine |
 
@@ -149,8 +176,10 @@ Body: [`InstallRequest`](#installrequest). Response: `{"jobId": "install-…"}`.
 | `natFixPolicy` | remedy for `daemon.json "iptables": false`: `restart` \| `manual` \| `skip` |
 | `registry*` | online bundles: docker login on the target before `docker compose pull`; the login state persists in the target's docker config (same as a manual `docker login`) so re-installs can leave it empty |
 
-Secrets (`password`, `keyPass`, `sudoPassword`, `registryPassword`) are passed
-through stdin/SSH channels only, never persisted by the tool.
+Secrets (`password`, `keyPass`, `sudoPassword`, `registryPassword`) travel
+through the SSH/stdin channels, never command-line arguments. The only
+on-target artifact is a 0600 sudo credential file, removed when the install job
+ends.
 
 ### `GET /api/jobs/{id}?offset=N`
 

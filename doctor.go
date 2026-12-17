@@ -12,7 +12,6 @@ package main
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -95,10 +94,12 @@ func stripIptablesFlag(raw string) (out string, changed bool, err error) {
 
 // inspectBridgeNets dynamically enumerates every bridge network with its
 // subnet and bridge interface (parsing the raw docker network inspect JSON
-// instead of stitching a fragile --format in shell).
-func inspectBridgeNets(ctx context.Context, runner Runner) ([]bridgeNet, error) {
+// instead of stitching a fragile --format in shell). sudo elevates the
+// docker client: without it, a non-root target user who is not in the docker
+// group sees no networks at all and the diagnosis reports false findings.
+func inspectBridgeNets(ctx context.Context, runner Runner, sudo string) ([]bridgeNet, error) {
 	out, err := runner.Capture(ctx, "",
-		`docker network inspect $(docker network ls -q --filter driver=bridge) 2>/dev/null || true`, nil)
+		fmt.Sprintf(`%s docker network inspect $(%s docker network ls -q --filter driver=bridge) 2>/dev/null || true`, sudo, sudo), nil)
 	if err != nil {
 		return nil, fmt.Errorf("docker network inspect failed: %w", err)
 	}
@@ -160,9 +161,9 @@ func masqRuleFor(subnet, bridge string) string {
 // timeouts talking to an MQTT broker while the host worked fine. Root cause:
 // dockerd wrote no MASQUERADE rules, so container traffic left the NIC with
 // a private source IP and no reply ever came back.
-func diagnoseNAT(ctx context.Context, runner Runner) (*natDiagnosis, error) {
+func diagnoseNAT(ctx context.Context, runner Runner, sudo string) (*natDiagnosis, error) {
 	d := &natDiagnosis{}
-	if raw, err := runner.Capture(ctx, "", `cat `+daemonJSONPath+` 2>/dev/null || true`, nil); err == nil {
+	if raw, err := runner.Capture(ctx, "", fmt.Sprintf(`%s cat %s 2>/dev/null || true`, sudo, daemonJSONPath), nil); err == nil {
 		raw = strings.TrimSpace(raw)
 		d.DaemonJSONExists = raw != ""
 		d.IptablesDisabled = daemonIptablesDisabled(raw)
@@ -170,13 +171,13 @@ func diagnoseNAT(ctx context.Context, runner Runner) (*natDiagnosis, error) {
 	if out, err := runner.Capture(ctx, "", `sysctl -n net.ipv4.ip_forward 2>/dev/null`, nil); err == nil {
 		d.IPForward = strings.TrimSpace(out) == "1"
 	}
-	if out, err := runner.Capture(ctx, "", `iptables -S FORWARD 2>/dev/null | head -1`, nil); err == nil {
+	if out, err := runner.Capture(ctx, "", fmt.Sprintf(`%s iptables -S FORWARD 2>/dev/null | head -1`, sudo), nil); err == nil {
 		// shaped like "-P FORWARD ACCEPT"
 		if f := strings.Fields(strings.TrimSpace(out)); len(f) >= 3 {
 			d.ForwardPolicy = strings.Trim(strings.Join(f[2:], " "), "[]")
 		}
 	}
-	nets, err := inspectBridgeNets(ctx, runner)
+	nets, err := inspectBridgeNets(ctx, runner, sudo)
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +187,7 @@ func diagnoseNAT(ctx context.Context, runner Runner) (*natDiagnosis, error) {
 			continue
 		}
 		chk, cerr := runner.Capture(ctx, "", fmt.Sprintf(
-			`iptables -t nat -C POSTROUTING %s 2>/dev/null && echo yes || echo no`, masqRuleFor(n.Subnet, n.Bridge)), nil)
+			`%s iptables -t nat -C POSTROUTING %s 2>/dev/null && echo yes || echo no`, sudo, masqRuleFor(n.Subnet, n.Bridge)), nil)
 		if cerr == nil && strings.TrimSpace(chk) != "yes" {
 			d.MissingMASQ = append(d.MissingMASQ, fmt.Sprintf("%s (%s via %s)", n.Subnet, n.Name, n.Bridge))
 		}
@@ -195,7 +196,7 @@ func diagnoseNAT(ctx context.Context, runner Runner) (*natDiagnosis, error) {
 		// installation, is not a problem).
 		if d.ForwardPolicy == "DROP" {
 			chk2, _ := runner.Capture(ctx, "", fmt.Sprintf(
-				`iptables -S FORWARD 2>/dev/null | grep -c -- '-s %s.*ACCEPT'`, n.Subnet), nil)
+				`%s iptables -S FORWARD 2>/dev/null | grep -c -- '-s %s.*ACCEPT'`, sudo, n.Subnet), nil)
 			if c, e := strconv.Atoi(strings.TrimSpace(chk2)); e == nil && c == 0 {
 				d.ForwardDropForNets = append(d.ForwardDropForNets, n.Subnet)
 			}
@@ -331,9 +332,34 @@ func writeRootFile(ctx context.Context, runner Runner, sudo, path, content strin
 	if err == nil && strings.TrimSpace(sum) == sha256Hex(content) {
 		return nil // already present with identical content
 	}
-	b64 := base64.StdEncoding.EncodeToString([]byte(content))
-	return runner.Run(ctx, io.Discard, "", fmt.Sprintf(
-		`printf %%s %s | base64 -d | %s tee %s >/dev/null`, shQuote(b64), sudo, shQuote(path)), nil)
+	// Writing via a temp file keeps the content out of the command line and
+	// works for every elevation shape: `sudo -S` prefixes read their password
+	// from stdin, so a pipeline that feeds the content into tee (the previous
+	// implementation) silently produced an empty file in password-sudo mode.
+	tmp := fmt.Sprintf("/tmp/.compose-installer-write-%d", time.Now().UnixNano())
+	if err := runner.WriteFile(tmp, []byte(content)); err != nil {
+		return fmt.Errorf("failed to write the temporary file %s: %w", tmp, err)
+	}
+	defer func() {
+		_ = runner.Run(context.Background(), io.Discard, "", "rm -f "+shQuote(tmp), nil)
+	}()
+	if err := runner.Run(ctx, io.Discard, "", "chmod 600 "+shQuote(tmp), nil); err != nil {
+		return fmt.Errorf("failed to secure the temporary file %s: %w", tmp, err)
+	}
+	if err := runner.Run(ctx, io.Discard, "", fmt.Sprintf(
+		`%s install -m 0644 %s %s`, sudo, shQuote(tmp), shQuote(path)), nil); err != nil {
+		return fmt.Errorf("failed to install %s: %w", path, err)
+	}
+	// Verify the result: a silently truncated privileged file (the old
+	// pipeline bug) breaks docker or the next boot without any visible error.
+	got, gerr := runner.Capture(ctx, "", fmt.Sprintf(`sha256sum %s 2>/dev/null | cut -d' ' -f1`, shQuote(path)), nil)
+	if gerr != nil {
+		return fmt.Errorf("failed to verify %s after writing: %w", path, gerr)
+	}
+	if strings.TrimSpace(got) != sha256Hex(content) {
+		return fmt.Errorf("verification failed after writing %s: content does not match (refusing to continue with a half-written file)", path)
+	}
+	return nil
 }
 
 // ensureNATRulesManual is option B: immediately add the missing MASQUERADE
@@ -341,7 +367,7 @@ func writeRootFile(ctx context.Context, runner Runner, sudo, path, content strin
 // recomputes them at boot, so removed docker networks never leave stale
 // rules behind).
 func ensureNATRulesManual(ctx context.Context, runner Runner, j *Job, sudo string) error {
-	nets, err := inspectBridgeNets(ctx, runner)
+	nets, err := inspectBridgeNets(ctx, runner, sudo)
 	if err != nil {
 		return err
 	}
@@ -351,8 +377,8 @@ func ensureNATRulesManual(ctx context.Context, runner Runner, j *Job, sudo strin
 			continue
 		}
 		chk, cerr := runner.Capture(ctx, "", fmt.Sprintf(
-			`iptables -t nat -C POSTROUTING %s 2>/dev/null && echo yes || echo no`, masqRuleFor(n.Subnet, n.Bridge)), nil)
-		if cerr != nil && strings.Contains(cerr.Error(), "docker") {
+			`%s iptables -t nat -C POSTROUTING %s 2>/dev/null && echo yes || echo no`, sudo, masqRuleFor(n.Subnet, n.Bridge)), nil)
+		if cerr != nil {
 			return cerr
 		}
 		if cerr == nil && strings.TrimSpace(chk) == "yes" {
@@ -387,7 +413,7 @@ func ensureNATRulesManual(ctx context.Context, runner Runner, j *Job, sudo strin
 // -> restart docker -> wait until ready. Idempotent: a no-op when the key is
 // absent.
 func fixDaemonJSONRestart(ctx context.Context, runner Runner, j *Job, sudo string) error {
-	raw, err := runner.Capture(ctx, "", `cat `+daemonJSONPath+` 2>/dev/null || true`, nil)
+	raw, err := runner.Capture(ctx, "", fmt.Sprintf(`%s cat %s 2>/dev/null || true`, sudo, daemonJSONPath), nil)
 	if err != nil {
 		return err
 	}
@@ -416,7 +442,7 @@ func fixDaemonJSONRestart(ctx context.Context, runner Runner, j *Job, sudo strin
 	j.Logf("docker restarted, waiting for it to become ready...")
 	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
-		if out, cerr := runner.Capture(ctx, "", `docker info >/dev/null 2>&1 && echo ok`, nil); cerr == nil && strings.TrimSpace(out) == "ok" {
+		if out, cerr := runner.Capture(ctx, "", fmt.Sprintf(`%s docker info >/dev/null 2>&1 && echo ok`, sudo), nil); cerr == nil && strings.TrimSpace(out) == "ok" {
 			j.Logf("docker is ready")
 			return nil
 		}
@@ -467,7 +493,7 @@ var endpointRe = regexp.MustCompile(`^[A-Za-z0-9._-]+:[0-9]{1,5}$`)
 // and probes connectivity: gateway -> public internet -> business endpoint
 // (TCP) -> DNS. The probe image comes from the bundle (nothing to pull in an
 // offline environment).
-func probeContainerEgress(ctx context.Context, runner Runner, j *Job, network, probeImage, endpoint string) (*probeResult, error) {
+func probeContainerEgress(ctx context.Context, runner Runner, j *Job, sudo, network, probeImage, endpoint string) (*probeResult, error) {
 	if endpoint != "" && !endpointRe.MatchString(endpoint) {
 		j.Logf("warning: business endpoint %q is malformed (expected host:port), skipping the endpoint probe", endpoint)
 		endpoint = ""
@@ -483,8 +509,8 @@ nc -z -w3 $H $P >/dev/null 2>&1 && echo EP:ok || echo EP:fail`
 	script += `
 nslookup baidu.com >/dev/null 2>&1 && echo DNS:ok || echo DNS:fail`
 	out, err := runner.Capture(ctx, "", fmt.Sprintf(
-		`docker run --rm --network %s --entrypoint sh %s -c %s 2>&1 || true`,
-		shQuote(network), shQuote(probeImage), shQuote(script)), nil)
+		`%s docker run --rm --network %s --entrypoint sh %s -c %s 2>&1 || true`,
+		sudo, shQuote(network), shQuote(probeImage), shQuote(script)), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -511,6 +537,21 @@ nslookup baidu.com >/dev/null 2>&1 && echo DNS:ok || echo DNS:fail`
 
 // ---------------- doctor subcommand ----------------
 
+// detectSudoAccess returns the elevation prefix usable non-interactively:
+// "" when already root, "sudo -n" when passwordless sudo works. ok=false
+// means privileged probes will be incomplete (a sudo password cannot be
+// collected by this read-only command).
+func detectSudoAccess(ctx context.Context, runner Runner) (sudo string, ok bool) {
+	var id strings.Builder
+	if err := runner.Run(ctx, &id, "", `id -u`, nil); err == nil && strings.TrimSpace(id.String()) == "0" {
+		return "", true
+	}
+	if err := runner.Run(ctx, io.Discard, "", `sudo -n true 2>/dev/null`, nil); err == nil {
+		return "sudo -n", true
+	}
+	return "", false
+}
+
 // runDoctor is the doctor subcommand body: diagnose -> conclusion -> fix
 // commands; returns the exit code (0 healthy / 1 issues found / 2 could not
 // diagnose). It covers the host-level failure classes: container egress
@@ -519,7 +560,11 @@ nslookup baidu.com >/dev/null 2>&1 && echo DNS:ok || echo DNS:fail`
 func runDoctor(ctx context.Context, runner Runner, w io.Writer) int {
 	exit := 0
 	fmt.Fprintln(w, "== compose-installer doctor: host diagnostics (NAT / kernel quotas / docker) ==")
-	d, err := diagnoseNAT(ctx, runner)
+	sudo, privileged := detectSudoAccess(ctx, runner)
+	if !privileged {
+		fmt.Fprintln(w, "[warning] not running as root and passwordless sudo is unavailable: privileged probes may report false findings; re-run with sudo for a complete diagnosis")
+	}
+	d, err := diagnoseNAT(ctx, runner, sudo)
 	if err != nil {
 		fmt.Fprintf(w, "[error] NAT diagnosis did not complete: %v\n(this command must run on the docker host)\n", err)
 		exit = 2
@@ -560,11 +605,11 @@ func runDoctor(ctx context.Context, runner Runner, w io.Writer) int {
 	// containers on a cgroup v2 host (the default on Ubuntu 22.04+,
 	// Debian 11+, RHEL 9).
 	fmt.Fprintln(w)
-	ver, verr := runner.Capture(ctx, "", `docker version --format '{{.Server.Version}}' 2>/dev/null`, nil)
+	ver, verr := runner.Capture(ctx, "", fmt.Sprintf(`%s docker version --format '{{.Server.Version}}' 2>/dev/null`, sudo), nil)
 	if verr != nil || strings.TrimSpace(ver) == "" {
 		fmt.Fprintln(w, "docker=unavailable (not installed / daemon not running / current user lacks docker permission)")
 	} else {
-		cg, _ := runner.Capture(ctx, "", `docker info --format '{{.CgroupVersion}}' 2>/dev/null`, nil)
+		cg, _ := runner.Capture(ctx, "", fmt.Sprintf(`%s docker info --format '{{.CgroupVersion}}' 2>/dev/null`, sudo), nil)
 		ver = strings.TrimSpace(ver)
 		fmt.Fprintf(w, "docker daemon=%s cgroup=v%s\n", ver, strings.TrimSpace(cg))
 		if !dockerVersionAtLeast(ver, dockerMinMajor, dockerMinMinor) {
@@ -601,9 +646,9 @@ func doctorPrintFixes(w io.Writer, cmds []string, exit int) int {
 // composeNetworkName finds the network of a compose project by matching the
 // label com.docker.compose.project (the compose project name is the compose
 // file's directory name, e.g. repo/<workdir> in the install layout).
-func composeNetworkName(ctx context.Context, runner Runner, project string) (string, error) {
+func composeNetworkName(ctx context.Context, runner Runner, sudo, project string) (string, error) {
 	out, err := runner.Capture(ctx, "", fmt.Sprintf(
-		`docker network ls --filter label=com.docker.compose.project=%s --format '{{.Name}}' | head -1`, shQuote(project)), nil)
+		`%s docker network ls --filter label=com.docker.compose.project=%s --format '{{.Name}}' | head -1`, sudo, shQuote(project)), nil)
 	if err != nil {
 		return "", err
 	}

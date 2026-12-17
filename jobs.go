@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -18,13 +19,12 @@ type Job struct {
 	Created  time.Time
 	Finished time.Time
 	lines    []string
+	sink     io.Writer // optional live mirror (CLI mode)
 }
 
 func (j *Job) Logf(format string, args ...any) {
 	line := fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
-	j.mu.Lock()
-	j.lines = append(j.lines, line)
-	j.mu.Unlock()
+	j.emit(line)
 }
 
 // Write implements io.Writer: command output is appended to the log line by
@@ -34,11 +34,21 @@ func (j *Job) Write(p []byte) (int, error) {
 		if line == "" {
 			continue
 		}
-		j.mu.Lock()
-		j.lines = append(j.lines, line)
-		j.mu.Unlock()
+		j.emit(line)
 	}
 	return len(p), nil
+}
+
+// emit appends a log line and mirrors it to the optional sink (used by the
+// CLI to stream progress to stdout without polling the job store).
+func (j *Job) emit(line string) {
+	j.mu.Lock()
+	j.lines = append(j.lines, line)
+	sink := j.sink
+	j.mu.Unlock()
+	if sink != nil {
+		_, _ = fmt.Fprintln(sink, line)
+	}
 }
 
 func (j *Job) finish(status, errMsg string) {
@@ -47,9 +57,14 @@ func (j *Job) finish(status, errMsg string) {
 	j.Err = errMsg
 	j.Finished = time.Now()
 	dur := j.Finished.Sub(j.Created)
-	j.lines = append(j.lines, fmt.Sprintf("[%s] %s %s, total time %s",
-		j.Finished.Format("15:04:05"), map[bool]string{true: "job finished", false: "job failed"}[status == "success"], status, fmtDuration(dur)))
+	line := fmt.Sprintf("[%s] %s %s, total time %s",
+		j.Finished.Format("15:04:05"), map[bool]string{true: "job finished", false: "job failed"}[status == "success"], status, fmtDuration(dur))
+	j.lines = append(j.lines, line)
+	sink := j.sink
 	j.mu.Unlock()
+	if sink != nil {
+		_, _ = fmt.Fprintln(sink, line)
+	}
 }
 
 // Times returns the start/end times (end is the zero value until finished).
@@ -100,9 +115,22 @@ func NewJobStore() *JobStore {
 	return &JobStore{jobs: map[string]*Job{}}
 }
 
+// NewJob creates a standalone job for CLI mode. When sink is non-nil, every
+// log line is also written to it immediately (the store remains optional).
+func NewJob(kind string, sink io.Writer) *Job {
+	return &Job{
+		ID:      fmt.Sprintf("%s-cli-%d", kind, time.Now().UnixNano()),
+		Kind:    kind,
+		Status:  "running",
+		Created: time.Now(),
+		sink:    sink,
+	}
+}
+
 func (s *JobStore) Create(kind string) *Job {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.pruneLocked()
 	s.seq++
 	j := &Job{
 		ID:      fmt.Sprintf("%s-%d-%d", kind, time.Now().Unix(), s.seq),
@@ -112,6 +140,29 @@ func (s *JobStore) Create(kind string) *Job {
 	}
 	s.jobs[j.ID] = j
 	return j
+}
+
+// maxJobs bounds the in-memory job store of a long-running server (each job
+// carries its full log). Finished jobs beyond the limit are dropped oldest
+// first; running jobs are never evicted.
+const maxJobs = 100
+
+func (s *JobStore) pruneLocked() {
+	for len(s.jobs) >= maxJobs {
+		var oldest *Job
+		for _, j := range s.jobs {
+			if j.Status == "running" {
+				continue
+			}
+			if oldest == nil || j.Created.Before(oldest.Created) {
+				oldest = j
+			}
+		}
+		if oldest == nil {
+			return // all jobs are running: nothing safe to evict
+		}
+		delete(s.jobs, oldest.ID)
+	}
 }
 
 func (s *JobStore) Get(id string) (*Job, bool) {

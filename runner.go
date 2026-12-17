@@ -503,7 +503,18 @@ func (r *SSHRunner) Run(ctx context.Context, out io.Writer, dir, cmd string, env
 	go func() { done <- sess.Run(full) }()
 	select {
 	case <-ctx.Done():
+		// Close the session and wait for the remote process to be reaped:
+		// returning while sess.Run still writes into the caller's writer
+		// races with the caller (strings.Builder is not concurrency-safe) and
+		// leaves the channel open.
 		_ = sess.Signal(ssh.SIGKILL)
+		_ = sess.Close()
+		select {
+		case finalErr := <-done:
+			_ = finalErr
+		case <-time.After(5 * time.Second):
+			// The session is closed; do not hang forever on a wedged channel.
+		}
 		return ctx.Err()
 	case err := <-done:
 		return err
@@ -531,11 +542,15 @@ func (r *SSHRunner) Capture(ctx context.Context, dir, cmd string, env []string) 
 	// The directory part of the temp file path must already exist; do not
 	// fold module paths (containing slashes) into it.
 	tmp := fmt.Sprintf("/tmp/.compose-installer-capture-%d", time.Now().UnixNano())
+	// Clean up even when the command itself fails (the output file may still
+	// exist), and keep the captured output private: probe output can contain
+	// host details or command arguments.
+	defer func() { _ = r.sftp.Remove(tmp) }()
 	wrapped := fmt.Sprintf("( %s ) > %s 2>&1", strings.TrimRight(cmd, "\n"), shQuote(tmp))
+	wrapped = "umask 077; " + wrapped
 	if err := r.Run(ctx, io.Discard, dir, wrapped, env); err != nil {
 		return "", err
 	}
-	defer func() { _ = r.sftp.Remove(tmp) }()
 	f, err := r.sftp.Open(tmp)
 	if err != nil {
 		return "", fmt.Errorf("failed to read command output %s: %w", tmp, err)
@@ -749,6 +764,10 @@ func (r *SSHRunner) FileMD5(file string) (string, error) {
 // cd + command.
 func renderScript(dir, cmd string, env []string) string {
 	var b bytes.Buffer
+	// set -e goes first: a failed `cd` below must abort the script instead of
+	// letting relative commands (the install flow used to `rm -rf repo images`
+	// after cd) run in the wrong, potentially dangerous directory.
+	b.WriteString("set -e\n")
 	for _, kv := range env {
 		parts := strings.SplitN(kv, "=", 2)
 		if len(parts) != 2 {
@@ -757,9 +776,8 @@ func renderScript(dir, cmd string, env []string) string {
 		fmt.Fprintf(&b, "export %s=%s\n", parts[0], shQuote(parts[1]))
 	}
 	if dir != "" {
-		fmt.Fprintf(&b, "cd %s\n", shQuote(dir))
+		fmt.Fprintf(&b, "cd %s || exit 1\n", shQuote(dir))
 	}
-	b.WriteString("set -e\n")
 	b.WriteString(cmd)
 	b.WriteString("\n")
 	return b.String()

@@ -145,8 +145,13 @@ func TestDefaultInstallDirFor(t *testing.T) {
 		t.Errorf("remote/ops = %q, want /home/ops/%s", got, name)
 	}
 	if runtime.GOOS == "linux" {
-		if got := defaultInstallDirFor(name, "local", ""); got != "/opt/"+name {
-			t.Errorf("local/linux = %q, want /opt/%s", got, name)
+		want := "/opt/" + name
+		if os.Geteuid() != 0 {
+			home, _ := os.UserHomeDir()
+			want = filepath.ToSlash(filepath.Join(home, name))
+		}
+		if got := defaultInstallDirFor(name, "local", ""); got != want {
+			t.Errorf("local/linux = %q, want %s", got, want)
 		}
 	} else if home, err := os.UserHomeDir(); err == nil {
 		if got := defaultInstallDirFor(name, "local", ""); got != filepath.ToSlash(filepath.Join(home, name)) {
@@ -246,6 +251,7 @@ func TestReadBundleManifest(t *testing.T) {
 	}
 
 	want := &BundleManifest{
+		SchemaVersion:  BundleSchemaVersion,
 		Product:        "myapp",
 		Env:            "prod",
 		Version:        "1.0",
@@ -254,6 +260,7 @@ func TestReadBundleManifest(t *testing.T) {
 		InstallDirName: "myapp-deploy",
 		RequiredEnv:    []string{"A", "B"},
 		EnvRewrites:    map[string]string{"UPLOADS_HOST_PATH": "{installDir}/data/uploads"},
+		Images:         []string{"example/myapp:1.0"},
 	}
 	raw, err := json.Marshal(want)
 	if err != nil {
@@ -282,6 +289,28 @@ func TestReadBundleManifest(t *testing.T) {
 	if got.EnvRewrites["UPLOADS_HOST_PATH"] != "{installDir}/data/uploads" {
 		t.Errorf("EnvRewrites round-trip mismatch: %v", got.EnvRewrites)
 	}
+
+	// Path-escaping manifests are rejected instead of being trusted on the
+	// target (the install flow removes and chowns directories under these
+	// fields).
+	for name, mutate := range map[string]func(*BundleManifest){
+		"installDirName traversal": func(m *BundleManifest) { m.InstallDirName = "../../etc" },
+		"workdir traversal":        func(m *BundleManifest) { m.Workdir = "../../etc" },
+		"composeFile traversal":    func(m *BundleManifest) { m.ComposeFile = "../evil.yml" },
+		"env export injection":     func(m *BundleManifest) { m.EnvRewrites = map[string]string{"A": "x\nevil=1"} },
+	} {
+		bad := *want
+		mutate(&bad)
+		raw, err := json.Marshal(&bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := filepath.Join(dir, strings.ReplaceAll(name, " ", "-")+".tar.gz")
+		writeTarGz(t, f, map[string]string{"manifest.json": string(raw)})
+		if _, err := readBundleManifest(f); err == nil {
+			t.Errorf("%s: malformed manifest was accepted", name)
+		}
+	}
 }
 
 // writeTarGz builds a small tar.gz for reader tests.
@@ -306,5 +335,46 @@ func writeTarGz(t *testing.T, file string, files map[string]string) {
 	}
 	if err := os.WriteFile(file, buf.Bytes(), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// validateInstallDir must refuse destructive targets (root, relative paths).
+func TestValidateInstallDir(t *testing.T) {
+	for _, bad := range []string{".", "relative/dir", "/", "//"} {
+		if err := validateInstallDir(bad); err == nil {
+			t.Errorf("validateInstallDir(%q) accepted a dangerous path", bad)
+		}
+	}
+	for _, ok := range []string{"/opt/myapp", "/home/rick/myapp", ""} {
+		if err := validateInstallDir(ok); err != nil {
+			t.Errorf("validateInstallDir(%q) = %v, want nil", ok, err)
+		}
+	}
+}
+
+// The docker-offline entry point must be a plain file name: it runs as root
+// on the target, so a path escape would execute an arbitrary script.
+func TestValidateInstallScriptName(t *testing.T) {
+	for _, bad := range []string{"", ".", "..", "../evil.sh", "/tmp/evil.sh", "a/b.sh", `a\b.sh`} {
+		if err := validateInstallScriptName(bad); err == nil {
+			t.Errorf("validateInstallScriptName(%q) accepted a path escape", bad)
+		}
+	}
+	if err := validateInstallScriptName("install.sh"); err != nil {
+		t.Errorf("install.sh rejected: %v", err)
+	}
+}
+
+// renderScript must arm set -e before cd: a failed cd used to let relative
+// commands (the extraction cleanup) run in the wrong directory.
+func TestRenderScriptFailsClosed(t *testing.T) {
+	script := renderScript("/nonexistent/dir", "rm -rf repo", []string{"A=b"})
+	setIdx := strings.Index(script, "set -e")
+	cdIdx := strings.Index(script, "cd ")
+	if setIdx < 0 || cdIdx < 0 || setIdx > cdIdx {
+		t.Fatalf("set -e must precede cd:\n%s", script)
+	}
+	if !strings.Contains(script, "|| exit 1") {
+		t.Errorf("cd must abort the script explicitly:\n%s", script)
 	}
 }

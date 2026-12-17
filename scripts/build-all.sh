@@ -11,7 +11,7 @@
 set -e
 cd "$(dirname "$0")/.."
 
-VER=$(git rev-parse --short HEAD 2>/dev/null || echo dev)
+VER=$(git describe --tags --always 2>/dev/null || echo dev)
 LDFLAGS="-s -w -X main.version=${VER}"
 
 for p in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do

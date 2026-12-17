@@ -296,6 +296,9 @@ func runPack(ctx context.Context, j packLogger, req PackRequest) (err error) {
 		EnvExports:     p.EnvExports,
 		EnvRewrites:    p.EnvRewrites,
 	}
+	if err := m.Validate(); err != nil {
+		return fmt.Errorf("invalid bundle manifest: %w", err)
+	}
 	mraw, _ := json.MarshalIndent(&m, "", "  ")
 	if err := os.WriteFile(filepath.Join(bundleDir, "manifest.json"), mraw, 0o644); err != nil {
 		return err
@@ -708,17 +711,28 @@ func copyTree(src, dst string, skip map[string]bool) error {
 		if err != nil {
 			return err
 		}
-		defer in.Close()
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			in.Close()
 			return err
 		}
 		out, err := os.Create(target)
 		if err != nil {
+			in.Close()
 			return err
 		}
-		defer out.Close()
-		_, err = io.Copy(out, in)
-		return err
+		// Close explicitly per file: deferring inside a WalkDir callback holds
+		// one descriptor per file until the whole tree is walked (EMFILE on
+		// large source trees).
+		if _, err := io.Copy(out, in); err != nil {
+			out.Close()
+			in.Close()
+			return err
+		}
+		if err := out.Close(); err != nil {
+			in.Close()
+			return err
+		}
+		return in.Close()
 	})
 }
 
@@ -766,14 +780,14 @@ func copyRepoSubset(j packLogger, projectDir, dstRepo string, p *ProductConfig, 
 	srcWorkdir := filepath.Join(projectDir, workdir)
 	dstWorkdir := filepath.Join(dstRepo, workdir)
 
-	copyOne := func(srcBase, dstBase, rel string) error {
+	copyOneAs := func(srcBase, dstBase, rel, dstRel string) error {
 		src := filepath.Join(srcBase, rel)
 		st, err := os.Stat(src)
 		if err != nil {
 			j.Logf("not found in project, skipped: %s", rel)
 			return nil
 		}
-		dst := filepath.Join(dstBase, rel)
+		dst := filepath.Join(dstBase, dstRel)
 		if !st.IsDir() {
 			// Single file: copyTree only handles directories (a root
 			// rel=="." is skipped there), copy directly here.
@@ -781,27 +795,47 @@ func copyRepoSubset(j packLogger, projectDir, dstRepo string, p *ProductConfig, 
 			if err != nil {
 				return err
 			}
-			defer in.Close()
 			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				in.Close()
 				return err
 			}
 			out, err := os.Create(dst)
 			if err != nil {
+				in.Close()
 				return err
 			}
-			defer out.Close()
 			if _, err := io.Copy(out, in); err != nil {
+				out.Close()
+				in.Close()
+				return err
+			}
+			if err := out.Close(); err != nil {
+				in.Close()
+				return err
+			}
+			if err := in.Close(); err != nil {
 				return err
 			}
 		} else if err := copyTree(src, dst, repoSkipList()); err != nil {
 			return err
 		}
-		j.Logf("packed file: %s", rel)
+		j.Logf("packed file: %s", dstRel)
 		return nil
+	}
+	copyOne := func(srcBase, dstBase, rel string) error {
+		return copyOneAs(srcBase, dstBase, rel, rel)
 	}
 
 	// Entries relative to the compose working directory.
-	items := append([]string{composeFile, p.EnvTemplate}, p.ExtraFiles...)
+	// The env template is normalized to .env.example: the installer always
+	// reads that fixed name (the manifest does not carry the template name),
+	// so a custom `envTemplate` must not ship under its original name.
+	if p.EnvTemplate != "" {
+		if err := copyOneAs(srcWorkdir, dstWorkdir, p.EnvTemplate, ".env.example"); err != nil {
+			return err
+		}
+	}
+	items := append([]string{composeFile}, p.ExtraFiles...)
 	// Generic collection: the local (./xxx) directories referenced by the
 	// selected compose file ship automatically (entries missing from the
 	// project are skipped by copyOne; runtime directories are excluded).
@@ -886,13 +920,12 @@ func tarGzDir(srcDir, output string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 	gz := gzip.NewWriter(f)
-	defer gz.Close()
 	tw := tar.NewWriter(gz)
-	defer tw.Close()
-
-	return filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, err error) error {
+	// Close explicitly and in order (tar -> gzip -> file): the archive trailer
+	// and checksums are only written on Close, and a swallowed Close error
+	// (disk full, quota) used to leave a truncated bundle reported as success.
+	walkErr := filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -922,10 +955,31 @@ func tarGzDir(srcDir, output string) error {
 		if err != nil {
 			return err
 		}
-		defer in.Close()
-		_, err = io.Copy(tw, in)
-		return err
+		if _, err := io.Copy(tw, in); err != nil {
+			in.Close()
+			return err
+		}
+		return in.Close()
 	})
+	if walkErr != nil {
+		_ = tw.Close()
+		_ = gz.Close()
+		_ = f.Close()
+		return walkErr
+	}
+	if err := tw.Close(); err != nil {
+		_ = gz.Close()
+		_ = f.Close()
+		return fmt.Errorf("finalize tar archive: %w (the incomplete output remains at %s)", err, output)
+	}
+	if err := gz.Close(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("finalize gzip stream: %w (the incomplete output remains at %s)", err, output)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("finalize bundle file: %w (the incomplete output remains at %s)", err, output)
+	}
+	return nil
 }
 
 func osMkdirAll(dir string) {
