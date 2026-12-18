@@ -21,9 +21,10 @@ make lint         # go vet
 ```
 
 Requirements: Go >= 1.25, Node.js + pnpm for the web UI. The binary embeds
-`web/dist`; a placeholder `web/dist/index.html` is committed so a clean
-checkout builds (and `go install` works) without Node.js. Run `make web` to
-embed the real UI, and `make clean` to restore the placeholder.
+`web/dist`; a placeholder `web/dist/.keep` is committed so a clean checkout
+builds (and `go install` works) without Node.js. The binary serves an
+explanatory page when the UI was not built. Run `make web` to embed the real
+UI, and `make clean` to restore the placeholder.
 
 Layout:
 

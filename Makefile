@@ -19,8 +19,9 @@ all: build
 # docs/logo.svg is the single logo source; the copy under web/public is a
 # build artifact, not a second source.
 web:
-	@mkdir -p web/public
+	@mkdir -p web/public web/dist
 	 cp docs/logo.svg web/public/logo.svg 2>/dev/null || true
+	rm -rf web/dist/static web/dist/index.html
 	pnpm --dir web install
 	pnpm --dir web build
 
@@ -68,4 +69,4 @@ run:
 clean:
 	rm -rf $(BIN_DIR) $(DIST_DIR) web/dist
 	mkdir -p web/dist
-	printf '<!doctype html><html lang="en"><title>compose-installer</title><p>The web UI is not built in this checkout: run <code>make web</code> and rebuild the binary.</p></html>' > web/dist/index.html
+	: > web/dist/.keep

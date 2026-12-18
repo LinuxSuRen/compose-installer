@@ -20,6 +20,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"mime"
@@ -37,6 +38,20 @@ import (
 
 //go:embed all:web/dist
 var webDist embed.FS
+
+// webUIFallbackHTML is served when the binary was built without the web UI
+// (a clean checkout only carries web/dist/.keep). Release builds embed the
+// real UI via `make web`.
+const webUIFallbackHTML = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>compose-installer</title></head>
+<body style="font-family: system-ui, sans-serif; max-width: 42rem; margin: 4rem auto; line-height: 1.6">
+<h1>compose-installer</h1>
+<p>The web UI is not built into this binary.</p>
+<p>Build it with <code>make web</code> (or <code>pnpm --dir web install &amp;&amp; pnpm --dir web build</code>) and rebuild, or use the CLI: <code>compose-installer install &lt;bundle.tar.gz&gt;</code>.</p>
+</body>
+</html>
+`
 
 // version is injected at build time: -ldflags "-X main.version=<git short hash or tag>"
 var version = "dev"
@@ -276,8 +291,12 @@ func main() {
 				return
 			}
 		}
-		index, _ := fs.ReadFile(dist, "index.html")
+		index, err := fs.ReadFile(dist, "index.html")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if err != nil || len(index) == 0 {
+			_, _ = io.WriteString(w, webUIFallbackHTML)
+			return
+		}
 		_, _ = w.Write(index)
 	})
 

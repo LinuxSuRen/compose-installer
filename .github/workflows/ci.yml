@@ -21,9 +21,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      # web/dist/index.html is committed as a build placeholder so a clean
-      # checkout compiles (and `go install` works); the web job below builds
-      # the real UI.
+      # web/dist/.keep is committed so //go:embed works on a clean checkout
+      # (and `go install` works); the web job below builds the real UI.
       - run: go vet .
       - run: go build .
       - run: go test ./...

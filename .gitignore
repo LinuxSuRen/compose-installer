@@ -4,7 +4,7 @@
 *.exe
 *.log
 web/dist/*
-!web/dist/index.html
+!web/dist/.keep
 web/node_modules/
 web/public/
 coverage.out
