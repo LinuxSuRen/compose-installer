@@ -163,7 +163,7 @@ func (f *fakeRunner) Capture(ctx context.Context, dir, cmd string, env []string)
 // cgroup v2.
 func healthyDoctorRules() []fakeRule {
 	return []fakeRule{
-		{pat: "docker network inspect $(docker", out: `[{"Name":"bridge","Id":"abcdef0123456789","Options":{},"IPAM":{"Config":[{"Subnet":"172.17.0.0/16"}]},"Containers":{"c1":{"State":"running"}}}]`},
+		{pat: "docker network inspect", out: `[{"Name":"bridge","Id":"abcdef0123456789","Options":{},"IPAM":{"Config":[{"Subnet":"172.17.0.0/16"}]},"Containers":{"c1":{"State":"running"}}}]`},
 		{pat: "iptables -t nat -C POSTROUTING", out: "yes"},
 		{pat: "sysctl -n net.ipv4.ip_forward", out: "1"},
 		{pat: "iptables -S FORWARD", out: "-P FORWARD ACCEPT"},

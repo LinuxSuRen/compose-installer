@@ -62,7 +62,7 @@ Paths are relative to the project root, except `composeFiles` and
 |---|---|---|
 | `workdir` | `"."` | directory holding the compose file |
 | `composeFiles` | — | **required** (zero-config aside): environment → compose file. The selected file is renamed to `docker-compose.yml` in the bundle |
-| `envTemplate` | `".env.example"` | `.env` template shipped in the bundle; missing file is not an error |
+| `envTemplate` | `".env.example"` | `.env` template shipped in the bundle; a custom name is normalized to `.env.example` inside the bundle. Missing file is not an error |
 | `versions` | — | environment → version manifest path (schema below). Environments without an entry use the tags baked into the compose/env template |
 | `envExports` | — | extra `.env` entries written at install time; values support `{version}` |
 | `extraFiles` | — | additional files/dirs to ship (relative to `workdir`) |

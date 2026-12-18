@@ -13,7 +13,12 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
-    emptyOutDir: true,
+    // Keep the tracked web/dist/.keep placeholder. go:embed needs at least one
+    // file on a clean checkout, while a release build must leave the git tree
+    // clean (generated index.html/static are gitignored) or goreleaser aborts
+    // with "git is in a dirty state". Generated output is cleaned explicitly
+    // by the Makefile/release workflow before building.
+    emptyOutDir: false,
     // Avoid repo-wide ignore rules that sometimes match "assets", so the
     // embedded dist stays complete.
     assetsDir: 'static'

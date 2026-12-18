@@ -7,6 +7,9 @@ GO_IMAGE  ?= golang:1.25-bookworm
 GOPROXY   ?= direct
 BIN_DIR   := bin
 DIST_DIR  := dist
+# Single version source for local builds (release/container builds inject the
+# same value through -ldflags). Displayed as vX.Y.Z by the binary.
+VER       := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
 .PHONY: all web build build-linux build-local build-all release run clean test lint
 
@@ -16,14 +19,15 @@ all: build
 # docs/logo.svg is the single logo source; the copy under web/public is a
 # build artifact, not a second source.
 web:
-	@mkdir -p web/public
+	@mkdir -p web/public web/dist
 	 cp docs/logo.svg web/public/logo.svg 2>/dev/null || true
+	rm -rf web/dist/static web/dist/index.html
 	pnpm --dir web install
 	pnpm --dir web build
 
 # Local build (current platform, bin/compose-installer[.exe])
 build-local: web
-	go build -trimpath -ldflags "-s -w" -o $(BIN_DIR)/compose-installer .
+	go build -trimpath -ldflags "-s -w -X main.version=$(VER)" -o $(BIN_DIR)/compose-installer .
 
 # Build linux/amd64 inside the golang image (the common delivery form)
 build-linux: web
@@ -32,7 +36,7 @@ build-linux: web
 		-e GOFLAGS=-buildvcs=false -e GOPROXY=$(GOPROXY) \
 		-e CGO_ENABLED=0 -e GOOS=linux -e GOARCH=amd64 \
 		$(GO_IMAGE) \
-		go build -trimpath -ldflags "-s -w" -o $(BIN_DIR)/compose-installer-linux-amd64 .
+		go build -trimpath -ldflags "-s -w -X main.version=$(VER)" -o $(BIN_DIR)/compose-installer-linux-amd64 .
 
 build: build-linux
 
@@ -65,4 +69,4 @@ run:
 clean:
 	rm -rf $(BIN_DIR) $(DIST_DIR) web/dist
 	mkdir -p web/dist
-	printf '<!doctype html><html lang="en"><p>web UI not built yet: run pnpm install and pnpm build in web/</p></html>' > web/dist/index.html
+	: > web/dist/.keep

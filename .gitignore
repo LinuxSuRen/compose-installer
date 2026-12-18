@@ -1,9 +1,13 @@
-bin/
-dist/
+/bin/
+/dist/
 *.tar.gz
 *.exe
 *.log
-web/dist/
+web/dist/*
+!web/dist/.keep
 web/node_modules/
 web/public/
 coverage.out
+
+# local build output
+/compose-installer

@@ -1,11 +1,11 @@
 <template>
   <div class="card">
-    <div :class="['status', status]">
+    <div :class="['status', status]" role="status" aria-live="polite">
       {{ statusText }}
       <span class="muted" style="margin-left:10px">⏱ {{ elapsedText }}</span>
       <span v-if="jobId" class="muted">({{ jobId }})</span>
     </div>
-    <div ref="box" class="log-box">{{ lines.join('\n') }}</div>
+    <div ref="box" class="log-box" role="log" aria-label="job log">{{ lines.join('\n') }}</div>
   </div>
 </template>
 
@@ -39,10 +39,13 @@ const elapsedText = computed(() => {
 let offset = 0
 let pollTimer = null
 let tickTimer = null
+let pollSeq = 0
+let failures = 0
 
 watch(() => props.jobId, reset, { immediate: true })
 
 function reset () {
+  pollSeq++
   lines.value = []
   status.value = 'running'
   statusText.value = 'Running…'
@@ -50,6 +53,7 @@ function reset () {
   startedAtMs.value = 0
   durationMs.value = 0
   offset = 0
+  failures = 0
   clearInterval(pollTimer)
   clearInterval(tickTimer)
   pollTimer = setInterval(poll, 1000)
@@ -59,8 +63,14 @@ function reset () {
 
 async function poll () {
   if (!props.jobId) return
+  const seq = pollSeq
+  const jobId = props.jobId
   try {
-    const data = await api.job(props.jobId, offset)
+    const data = await api.job(jobId, offset)
+    // A stale response from a previous job (or a reset while in flight) must
+    // not append logs or overwrite the current status.
+    if (seq !== pollSeq || jobId !== props.jobId) return
+    failures = 0
     if (data.lines?.length) {
       lines.value.push(...data.lines)
       offset = data.total
@@ -72,14 +82,34 @@ async function poll () {
     if (data.startedAtMs) startedAtMs.value = data.startedAtMs
     if (data.durationMs) durationMs.value = data.durationMs
     if (data.status === 'success') statusText.value = '✔ Success'
-    if (data.status === 'failed') statusText.value = '✖ Failed: ' + (errText.value || 'see log')
+    else if (data.status === 'failed') statusText.value = '✖ Failed: ' + (errText.value || 'see log')
+    else statusText.value = 'Running…'
     if (data.status !== 'running') {
       clearInterval(pollTimer)
       clearInterval(tickTimer)
       pollTimer = null
       tickTimer = null
     }
-  } catch { /* transient network error: retried next round */ }
+  } catch (e) {
+    if (seq !== pollSeq || jobId !== props.jobId) return
+    const msg = e && e.message ? e.message : String(e)
+    // The server drops jobs when it restarts: stop polling and say so instead
+    // of retrying forever behind a frozen "Running…".
+    if (/(->\s*404|not found)/i.test(msg)) {
+      clearInterval(pollTimer)
+      clearInterval(tickTimer)
+      pollTimer = null
+      tickTimer = null
+      status.value = 'failed'
+      statusText.value = '✖ Job no longer exists on the server (it may have restarted); logs are lost'
+      emit('status', 'failed')
+      return
+    }
+    failures++
+    if (failures >= 3) {
+      statusText.value = 'Reconnecting… (' + msg + ')'
+    }
+  }
 }
 
 function fmt (ms) {

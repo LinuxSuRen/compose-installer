@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/user"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -106,6 +107,11 @@ func runInstall(ctx context.Context, j *Job, store *JobStore, req InstallRequest
 	}
 	defer runner.Close()
 	j.Logf("execution channel: %s (%s)", runner.Name(), platformLabel(runner.Platform()))
+	if _, isLocalRunner := runner.(*LocalRunner); isLocalRunner && runner.Platform() == "linux" && os.Geteuid() != 0 {
+		if ready, _ := dockerReady(ctx, runner, ""); !ready {
+			j.Logf("warning: local installs invoke docker as the current user; if docker requires sudo, add this user to the docker group (then log in again) or use an SSH install onto a Linux host")
+		}
+	}
 	if sr, ok := runner.(*SSHRunner); ok && !sr.SFTPEnabled() {
 		j.Logf("target sshd has no SFTP subsystem enabled; it will be enabled automatically later")
 	}
@@ -147,6 +153,9 @@ func runInstall(ctx context.Context, j *Job, store *JobStore, req InstallRequest
 	// Target paths always use / separators (the tool itself may run on
 	// Windows; a backslash breaks the remote bash/tar).
 	installDir = filepath.ToSlash(installDir)
+	if err := validateInstallDir(installDir); err != nil {
+		return err
+	}
 
 	// Determine the elevation method up front: directory creation,
 	// extraction and file writes below may all need it.
@@ -157,6 +166,21 @@ func runInstall(ctx context.Context, j *Job, store *JobStore, req InstallRequest
 	sudo, sudoMode, err := sudoPrefix(ctx, runner, j, sudoPass)
 	if err != nil {
 		return err
+	}
+	sudoBase := sudo // without the credential-file redirection added below
+	if sudoMode == "pass" {
+		// Feed sudo from a 0600 credential file instead of embedding the
+		// password in every command line: the remote command string is
+		// world-readable through ps, and long installs run dozens of elevated
+		// commands.
+		pwFile, werr := writeSudoPasswordFile(ctx, runner, sudoPass)
+		if werr != nil {
+			return werr
+		}
+		defer func() {
+			_ = runner.Run(context.Background(), io.Discard, "", "rm -f "+shQuote(pwFile), nil)
+		}()
+		sudo = fmt.Sprintf(`sudo -S -p '' < %s`, shQuote(pwFile))
 	}
 
 	// Enable the sftp subsystem automatically when the target lacks it
@@ -304,9 +328,15 @@ func runInstall(ctx context.Context, j *Job, store *JobStore, req InstallRequest
 			if err := lr.Exec(ctx, tw, installDir, []string{"tar", "-xzf", remoteBundle, "-C", ".", "-v"}, nil); err != nil {
 				return fmt.Errorf("extraction failed: %w", err)
 			}
-		} else if err := runner.Run(ctx, tw, installDir, fmt.Sprintf(
-			`%s rm -rf repo images docker-offline manifest.json %s && tar -xzf %s -C . -v`,
-			sudo, shQuote(extractMarker), shQuote(remoteBundle)), nil); err != nil {
+		} else if err := runner.Run(ctx, tw, "", fmt.Sprintf(
+			`%s rm -rf %s %s %s %s %s && tar -xzf %s -C %s -v`,
+			sudo,
+			shQuote(path.Join(installDir, "repo")),
+			shQuote(path.Join(installDir, "images")),
+			shQuote(path.Join(installDir, "docker-offline")),
+			shQuote(path.Join(installDir, "manifest.json")),
+			shQuote(extractMarker),
+			shQuote(remoteBundle), shQuote(installDir)), nil); err != nil {
 			return fmt.Errorf("extraction failed: %w", err)
 		}
 		if err := runner.WriteFile(extractMarker, []byte(localMD5)); err != nil {
@@ -395,6 +425,9 @@ func runInstall(ctx context.Context, j *Job, store *JobStore, req InstallRequest
 			script := req.InstallScript
 			if script == "" {
 				script = "install.sh"
+			}
+			if err := validateInstallScriptName(script); err != nil {
+				return err
 			}
 			scriptOK, err := runner.Exists(path.Join(installDir, "docker-offline", script))
 			if err != nil {
@@ -487,7 +520,7 @@ func runInstall(ctx context.Context, j *Job, store *JobStore, req InstallRequest
 	natNeedManual := false
 	if runner.Platform() == "linux" {
 		j.Logf("container egress check (daemon.json iptables switch and NAT rules)...")
-		if diag, derr := diagnoseNAT(ctx, runner); derr != nil {
+		if diag, derr := diagnoseNAT(ctx, runner, sudo); derr != nil {
 			j.Logf("warning: NAT diagnosis did not complete (%v), continuing the install", derr)
 		} else if diag.IptablesDisabled || len(diag.MissingMASQ) > 0 {
 			j.Logf("%s", diag.Summary())
@@ -570,39 +603,21 @@ func runInstall(ctx context.Context, j *Job, store *JobStore, req InstallRequest
 				registryLabel = "docker.io (default)"
 			}
 			j.Logf("logging into the image registry (on the target): %s (user %s)", registryLabel, req.RegistryUser)
-			if isLocal {
-				// Local: the password goes to docker login via stdin (no
-				// shell, never a command-line argument).
-				argv := []string{"docker", "login", "--password-stdin", "-u", req.RegistryUser}
-				if registry != "" {
-					argv = append(argv, registry)
-				}
-				if err := lr.ExecStdin(ctx, j, repoWorkdir, argv, nil, req.RegistryPassword+"\n"); err != nil {
-					return fmt.Errorf("docker login failed (check the registry address and credentials): %w", err)
-				}
-			} else {
-				// With sudo -S the first stdin line is consumed by sudo: the
-				// sudo password and the registry password are fed as two
-				// consecutive lines, docker login --password-stdin reads what
-				// remains; root / sudo -n shapes pipe just the registry
-				// password. Credentials never land in command-line arguments.
-				regPart := ""
-				if registry != "" {
-					regPart = " " + shQuote(registry)
-				}
-				var loginCmd string
-				if sudoMode == "pass" {
-					loginCmd = fmt.Sprintf(
-						`printf '%%s\n%%s\n' %s %s | sudo -S -p '' docker login --password-stdin -u %s%s`,
-						shQuote(sudoPass), shQuote(req.RegistryPassword), shQuote(req.RegistryUser), regPart)
-				} else {
-					loginCmd = fmt.Sprintf(
-						`printf '%%s\n' %s | %s docker login --password-stdin -u %s%s`,
-						shQuote(req.RegistryPassword), sudo, shQuote(req.RegistryUser), regPart)
-				}
-				if err := runner.Run(ctx, j, repoWorkdir, loginCmd, nil); err != nil {
-					return fmt.Errorf("docker login on the target failed (check the registry address and credentials): %w", err)
-				}
+			// Credentials go through stdin only: with sudo -S the first line is
+			// consumed by sudo, docker login --password-stdin reads the rest;
+			// root / sudo -n shapes feed just the registry password.
+			regPart := ""
+			if registry != "" {
+				regPart = " " + shQuote(registry)
+			}
+			loginCmd := fmt.Sprintf(`%s docker login --password-stdin -u %s%s`,
+				sudoBase, shQuote(req.RegistryUser), regPart)
+			stdin := req.RegistryPassword + "\n"
+			if sudoMode == "pass" {
+				stdin = sudoPass + "\n" + stdin
+			}
+			if err := runner.ExecStdin(ctx, j, repoWorkdir, []string{"bash", "-c", loginCmd}, nil, stdin); err != nil {
+				return fmt.Errorf("docker login on the target failed (check the registry address and credentials): %w", err)
 			}
 		} else {
 			j.Logf("no target registry account given, reusing the target's existing docker login")
@@ -737,14 +752,14 @@ func runInstall(ctx context.Context, j *Job, store *JobStore, req InstallRequest
 		j.Logf("container connectivity self-check (gateway/public/DNS)...")
 		// The compose project name is the directory holding the compose file
 		// (repo/<workdir> in the install layout).
-		if net, nerr := composeNetworkName(ctx, runner, path.Base(repoWorkdir)); nerr != nil {
+		if net, nerr := composeNetworkName(ctx, runner, sudo, path.Base(repoWorkdir)); nerr != nil {
 			j.Logf("warning: %v, skipping the connectivity self-check", nerr)
 		} else if img := pickProbeImage(m.Images); img == "" {
 			j.Logf("warning: no usable probe image in the bundle, skipping the connectivity self-check")
 		} else {
 			// endpoint probing is product-specific and stays with the
 			// products; the generic check covers gateway/public/DNS.
-			if res, perr := probeContainerEgress(ctx, runner, j, net, img, ""); perr != nil {
+			if res, perr := probeContainerEgress(ctx, runner, j, sudo, net, img, ""); perr != nil {
 				j.Logf("warning: connectivity probe failed to run (%v); run compose-installer doctor to investigate", perr)
 			} else {
 				summary := classifyProbe(res)
@@ -793,6 +808,14 @@ func loginuser(req InstallRequest) string {
 	if req.Mode == "remote" && req.SSH.User != "" {
 		return req.SSH.User
 	}
+	// Local installs: the user running the tool owns the install directory
+	// unless sudo created it; hand ownership back after elevation.
+	if req.Mode == "" || req.Mode == "local" {
+		if u, err := user.Current(); err == nil && u.Username != "" {
+			return u.Username
+		}
+		return os.Getenv("USER")
+	}
 	return ""
 }
 
@@ -813,12 +836,51 @@ func defaultInstallDirFor(dirName, mode, sshUser string) string {
 		}
 		return "/opt/" + dirName
 	}
-	if runtime.GOOS != "linux" {
+	// Local installs: only root can write /opt without elevation. A non-root
+	// user gets a home-directory default (matching the documented behavior
+	// and avoiding the sudo-created-but-not-chowned /opt dead end).
+	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			return filepath.ToSlash(filepath.Join(home, dirName))
 		}
 	}
 	return "/opt/" + dirName
+}
+
+// validateInstallDir rejects paths the installer must never treat as a
+// target: relative paths, the filesystem root and bare drive roots. The
+// install flow removes directories under this path and chowns it
+// recursively, so "/" or "C:\" would be destructive.
+func validateInstallDir(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	// Remote targets always use POSIX paths, while a local Windows install
+	// uses drive-letter paths; accept either shape but nothing relative.
+	slash := path.Clean(filepath.ToSlash(dir))
+	native := filepath.Clean(filepath.FromSlash(dir))
+	if !path.IsAbs(slash) && !filepath.IsAbs(native) {
+		return fmt.Errorf("install directory %q must be an absolute path", dir)
+	}
+	if slash == "/" {
+		return fmt.Errorf("refusing to install into the filesystem root (%q): choose a dedicated directory such as /opt/<name>", dir)
+	}
+	volume := filepath.VolumeName(native)
+	if volume != "" && strings.Trim(native[len(volume):], `/\`) == "" {
+		return fmt.Errorf("refusing to install into the filesystem root (%q): choose a dedicated directory such as /opt/<name>", dir)
+	}
+	return nil
+}
+
+// validateInstallScriptName keeps the docker-offline entry point inside the
+// bundle's docker-offline directory: the script is executed with elevated
+// privileges and must not be able to point anywhere else on the target.
+func validateInstallScriptName(script string) error {
+	if script == "" || script != path.Base(script) || script == "." || script == ".." ||
+		strings.ContainsAny(script, `/\`) {
+		return fmt.Errorf("install script %q must be a plain file name inside docker-offline (for example install.sh)", script)
+	}
+	return nil
 }
 
 // tuneSSHDSessionTimeout optional optimization: make sure the target sshd's
@@ -1269,11 +1331,12 @@ func sudoPrefix(ctx context.Context, runner Runner, j *Job, pass string) (string
 
 	// 2) password sudo (via stdin; -S reads the password from stdin)
 	if pass != "" {
-		var pw strings.Builder
-		if err := runner.Run(ctx, &pw, "", fmt.Sprintf(
-			`printf '%%s\n' %s | sudo -S -p '' true 2>/dev/null`, shQuote(pass)), nil); err == nil {
+		// The password goes through the process stdin, never into the command
+		// line (the remote command string is visible to every local user via
+		// ps / /proc/<pid>/cmdline).
+		if err := runner.ExecStdin(ctx, io.Discard, "", []string{"sudo", "-S", "-p", "", "true"}, nil, pass+"\n"); err == nil {
 			j.Logf("target user is not root; using sudo -S (password fed via stdin)")
-			return fmt.Sprintf(`printf '%%s\n' %s | sudo -S -p ''`, shQuote(pass)), "pass", nil
+			return `sudo -S -p ''`, "pass", nil
 		}
 		return "", "", fmt.Errorf("sudo password verification failed: make sure the password is correct (the SSH login password is used by default; a separate sudo password can be provided)")
 	}
@@ -1285,6 +1348,22 @@ func sudoPrefix(ctx context.Context, runner Runner, j *Job, pass string) (string
 	}
 
 	return "", "", fmt.Errorf("passwordless sudo is unavailable and no sudo password was given: configure NOPASSWD for the user, log in as root, add the user to the docker group, or provide a sudo password on the install page")
+}
+
+// writeSudoPasswordFile stores the sudo password on the target in a 0600
+// file that the elevation prefix feeds to `sudo -S` via stdin. The password
+// itself never appears in a command line. The caller removes the file when
+// the install ends.
+func writeSudoPasswordFile(ctx context.Context, runner Runner, pass string) (string, error) {
+	pwFile := path.Join("/tmp", fmt.Sprintf(".compose-installer-sudo-%d", time.Now().UnixNano()))
+	script := fmt.Sprintf(`umask 077; cat > %s`, shQuote(pwFile))
+	if err := runner.ExecStdin(ctx, io.Discard, "", []string{"bash", "-c", script}, nil, pass+"\n"); err != nil {
+		return "", fmt.Errorf("failed to prepare the sudo credential file: %w", err)
+	}
+	if err := runner.Run(ctx, io.Discard, "", "chmod 600 "+shQuote(pwFile), nil); err != nil {
+		return "", fmt.Errorf("failed to secure the sudo credential file: %w", err)
+	}
+	return pwFile, nil
 }
 
 // buildEnvFile renders the target .env in fixed layers, later entries
@@ -1409,6 +1488,9 @@ func readBundleManifest(bundlePath string) (*BundleManifest, error) {
 			var m BundleManifest
 			if err := json.Unmarshal(raw, &m); err != nil {
 				return nil, fmt.Errorf("failed to parse manifest.json: %w", err)
+			}
+			if err := m.Validate(); err != nil {
+				return nil, fmt.Errorf("invalid bundle manifest: %w", err)
 			}
 			return &m, nil
 		}

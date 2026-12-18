@@ -225,7 +225,10 @@ const localHint = computed(() => {
 })
 
 const installDirPlaceholder = computed(() => {
-  if (form.mode === 'local' && hostInfo.value && hostInfo.value.os !== 'linux') {
+  // Non-root local installs (any OS) and macOS/Windows default to the home
+  // directory; only root on Linux writes /opt without elevation.
+  if (form.mode === 'local' && hostInfo.value &&
+      (hostInfo.value.os !== 'linux' || !hostInfo.value.isRoot)) {
     const home = (hostInfo.value.home || '~').replace(/\\/g, '/')
     return `Empty = ${home}/${bundleName.value || '<name>'}`
   }

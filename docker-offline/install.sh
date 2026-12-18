@@ -40,7 +40,9 @@ command -v systemctl >/dev/null 2>&1 || die "systemctl not found (systemd requir
 # ---- skip when a healthy Docker already exists ----
 if [[ ${FORCE} -eq 0 ]] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   log "a working Docker detected, skipping installation (use --force to reinstall)"
-  docker compose version 2>/dev/null || docker-compose version >/dev/null 2>&1 || die "docker-compose missing, reinstall with --force"
+  # Only the compose v2 plugin counts: the whole install flow runs
+  # `docker compose ...`, so a legacy docker-compose v1 binary is not healthy.
+  docker compose version >/dev/null 2>&1 || die "docker compose v2 plugin missing (legacy docker-compose is not supported); rerun with --force to install the bundled plugin"
   exit 0
 fi
 
@@ -60,12 +62,14 @@ systemctl daemon-reload
 
 getent group docker >/dev/null 2>&1 || groupadd --system docker
 systemctl enable docker.service >/dev/null 2>&1 || true
+systemctl enable containerd.service >/dev/null 2>&1 || true
 # The binaries were just replaced by the materialized versions: a restart is
 # required so the still-running old dockerd exits — enable --now only starts
 # stopped services and never restarts an active one, otherwise Client (new
 # binary) and Server (old process) end up version-skewed (observed: after
 # installing 27.5.1 materials the Server kept reporting 29.7.1). Restarting
 # affects running containers (the install flow rebuilds them anyway).
+systemctl restart containerd.service
 systemctl restart docker.service
 
 # Under sudo, add the invoking user to the docker group so docker works

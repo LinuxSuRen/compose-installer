@@ -78,7 +78,7 @@
       <div class="form-grid" style="margin-top:10px">
         <div class="form-item">
           <label>Docker/compose installer image ({{ form.online ? 'online bundles need no installer image' : 'must contain /offline/install.sh' }})</label>
-          <input v-model.trim="form.installerImage" placeholder="registry.example.com/stable/docker:27.5.1-dind" :disabled="form.online" />
+          <input v-model.trim="form.installerImage" :placeholder="DEFAULT_INSTALLER_IMAGE" :disabled="form.online" />
         </div>
         <div class="form-item">
           <label>Materials path inside the image</label>
@@ -108,6 +108,10 @@ import { sessionState } from '../useSession'
 
 const emit = defineEmits(['started'])
 
+// Offline bundles extract docker/compose binaries from this image. Published
+// by the upstream project; override it for air-gapped mirrors.
+const DEFAULT_INSTALLER_IMAGE = 'ghcr.io/linuxsuren/compose-installer/docker-offline:27.5.1-dind'
+
 const form = sessionState('compose-installer.pack', {
   projectDir: '',
   product: '',
@@ -116,13 +120,18 @@ const form = sessionState('compose-installer.pack', {
   profileSel: [],
   platform: '',
   online: false,
-  installerImage: '',
+  installerImage: DEFAULT_INSTALLER_IMAGE,
   installerPath: '',
   output: '',
   registry: '',
   registryUser: '',
   registryPassword: ''
 }, ['registryPassword']) // passwords are never persisted
+
+// Form state saved before this default existed has an empty image string;
+// fill it in so the default is visible (clearing the field still opts out for
+// the current run).
+if (!form.installerImage) form.installerImage = DEFAULT_INSTALLER_IMAGE
 
 // /api/project drives product / env / version / profile options.
 const projectData = ref(null)

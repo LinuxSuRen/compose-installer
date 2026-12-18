@@ -20,15 +20,18 @@ make test         # go test ./...
 make lint         # go vet
 ```
 
-Requirements: Go >= 1.25, Node.js + pnpm for the web UI. The web UI must be
-built (or created via `make clean`) before `go build` — the binary embeds
-`web/dist`.
+Requirements: Go >= 1.25, Node.js + pnpm for the web UI. The binary embeds
+`web/dist`; a placeholder `web/dist/.keep` is committed so a clean checkout
+builds (and `go install` works) without Node.js. The binary serves an
+explanatory page when the UI was not built. Run `make web` to embed the real
+UI, and `make clean` to restore the placeholder.
 
 Layout:
 
 | Path | Content |
 |---|---|
 | `main.go` | HTTP server, REST API, embedded SPA |
+| `cli.go` | `pack` / `install` / `manifest` subcommands (headless mode) |
 | `pack.go` / `repo.go` | pack engine + version manifests |
 | `install.go` | install engine (local/SSH, docker bootstrap, `.env`, host conditioning) |
 | `doctor.go` | standalone host diagnostics |
@@ -41,8 +44,8 @@ Layout:
 Conventions:
 
 - Keep the REST API and bundle manifest **additive-only** (see
-  [docs/api.md](docs/api.md), [docs/bundle-format.md)) — mobile clients depend
-  on them.
+  [docs/api.md](docs/api.md), [docs/bundle-format.md](docs/bundle-format.md))
+  — mobile clients depend on them.
 - The install/pack engines encode years of field experience (digest pulls,
   sudo chains, NAT fixes, quota tuning). Preserve behavior; document *why*
   in comments when touching it.
@@ -51,4 +54,7 @@ Conventions:
 ## Releasing
 
 Maintainers: tags (`vX.Y.Z`) trigger [Release](.github/workflows/release.yml)
-— goreleaser binaries + multi-arch container image from the same commit.
+— goreleaser binaries + multi-arch container image from the same commit. The
+companion docker-offline image is built by
+[Docker Offline Image](.github/workflows/docker-offline.yml) from
+`docker-offline/build-matrix.env`.
